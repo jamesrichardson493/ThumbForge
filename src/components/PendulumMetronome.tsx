@@ -705,7 +705,7 @@ export function PendulumMetronome({
           <span className="text-[10px] font-semibold tracking-[0.14em] text-[#a79889] uppercase">
             Voice Isolation
           </span>
-          <span className="font-mono text-[10px] text-[#76695e]">Keys: B / T / M</span>
+          <span className="font-mono text-[10px] text-[#76695e]">Keys: B / T / V</span>
         </div>
         <div className="grid grid-cols-3 gap-1.5">
           {VOICE_MIX_OPTIONS.map((opt) => {
