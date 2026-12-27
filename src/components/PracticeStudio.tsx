@@ -1,61 +1,71 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
-  Clock,
+  Circle,
   Heart,
-  Library,
-  Pause,
-  Play,
   RotateCcw,
   Star,
-  Sparkles,
+  Timer,
+  Trophy,
   Zap,
 } from 'lucide-react';
 import type {
   AutoRampConfig,
   MetronomeSound,
-  Routine,
-  RoutineProgress,
   SubdivisionMode,
+  ThumbLesson,
   VoiceMixMode,
 } from '../types/thumb';
 import type { AudioVisualSnapshot, ThumbAudioEngine } from '../audio/ThumbAudioEngine';
 import { clampBpm, formatTimeMMSS } from '../audio/metronomeMath';
-import { getPillarMeta } from '../data/routines';
+import { PILLAR_MAP } from '../data/routines';
 import { PendulumMetronome } from './PendulumMetronome';
 import { GuitarProTabView } from './GuitarProTabView';
 
 interface PracticeStudioProps {
   engine: ThumbAudioEngine;
-  routine: Routine;
-  routineProgress?: RoutineProgress;
+  lesson: ThumbLesson;
+  totalLessonCount: number;
+  isCompleted: boolean;
   isFavorite: boolean;
+  personalBestBpm?: number;
+  prevLesson?: ThumbLesson;
+  nextLesson?: ThumbLesson;
+  onBack: () => void;
+  onSelectLesson: (lesson: ThumbLesson) => void;
+  onToggleCompleted: () => void;
   onToggleFavorite: () => void;
-  onOpenLibrary: () => void;
-  onCompleteSession: (peakBpm: number, stageBestBpmMap: Record<string, number>) => void;
-  onNextRoutine?: () => void;
+  onSavePersonalBest: (bpm: number) => void;
+  onLogSession: (params: { durationSec: number; maxBpm: number; markCompleted: boolean }) => void;
 }
 
 export function PracticeStudio({
   engine,
-  routine,
-  routineProgress,
+  lesson,
+  totalLessonCount,
+  isCompleted,
   isFavorite,
+  personalBestBpm,
+  prevLesson,
+  nextLesson,
+  onBack,
+  onSelectLesson,
+  onToggleCompleted,
   onToggleFavorite,
-  onOpenLibrary,
-  onCompleteSession,
-  onNextRoutine,
+  onSavePersonalBest,
+  onLogSession,
 }: PracticeStudioProps) {
-  const [stageIndex, setStageIndex] = useState(0);
-  const stage = routine.stages[stageIndex] ?? routine.stages[0];
+  const pillar = PILLAR_MAP[lesson.pillar];
 
-  const [bpm, setBpm] = useState(stage.startBpm);
+  const [bpm, setBpm] = useState(lesson.startBpm);
   const [isPlaying, setIsPlaying] = useState(false);
   const [sound, setSound] = useState<MetronomeSound>('woodblock');
   const [subdivision, setSubdivision] = useState<SubdivisionMode>('eighth');
-  const [swingAmount, setSwingAmount] = useState(stage.swingAmount ?? 0);
+  const [swingAmount, setSwingAmount] = useState(lesson.swingAmount ?? 0);
   const [countInEnabled, setCountInEnabled] = useState(true);
   const [autoRamp, setAutoRamp] = useState<AutoRampConfig>({
     enabled: false,
@@ -68,56 +78,48 @@ export function PracticeStudio({
   const [metronomeVolume, setMetronomeVolume] = useState(0.62);
   const [loopBarIndex, setLoopBarIndex] = useState<number | null>(null);
 
-  // Timeboxed 10:00 timer state
-  const [timerRunning, setTimerRunning] = useState(false);
-  const [stageSecondsLeft, setStageSecondsLeft] = useState(stage.durationSeconds);
-  const [totalSecondsLeft, setTotalSecondsLeft] = useState(600);
-  const [autoAdvanceStages, setAutoAdvanceStages] = useState(true);
-  const [sessionComplete, setSessionComplete] = useState(false);
+  // Elapsed focus timer (counts up while playing; calm manual progression, no auto-jump)
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [justMasteredBanner, setJustMasteredBanner] = useState(false);
+  const [pbSavedToast, setPbSavedToast] = useState(false);
+  const maxBpmReachedRef = useRef(lesson.startBpm);
+  const lastNonZeroGuitarVolsRef = useRef<{ bass: number; treble: number }>({
+    bass: 0.88,
+    treble: 0.88,
+  });
+  const lastClickVolRef = useRef(0.62);
 
-  // Peak BPM tracking during the 10-minute session
-  const peakBpmRef = useRef(stage.startBpm);
-  const stageBestRef = useRef<Record<string, number>>({ [stage.id]: stage.startBpm });
-
-  // Active playhead position updated only on slot transitions (not 60fps re-renders)
+  // Active playhead updated only when bar or slot transitions (zero 60fps re-renders)
   const [playhead, setPlayhead] = useState<{ bar: number; slot: number }>({ bar: 0, slot: -1 });
   const lastPlayheadRef = useRef<{ bar: number; slot: number }>({ bar: 0, slot: -1 });
 
-  const pillar = getPillarMeta(routine.pillar);
-
-  // Reset when switching routines
+  // Clean reset whenever active single lesson changes
   useEffect(() => {
     engine.stop();
     setIsPlaying(false);
-    setTimerRunning(false);
-    setSessionComplete(false);
-    setStageIndex(0);
+    setElapsedSec(0);
+    setJustMasteredBanner(false);
+    setPbSavedToast(false);
     setLoopBarIndex(null);
-    const first = routine.stages[0];
-    setBpm(first.startBpm);
-    setSwingAmount(first.swingAmount ?? 0);
-    setStageSecondsLeft(first.durationSeconds);
-    setTotalSecondsLeft(600);
-    peakBpmRef.current = first.startBpm;
-    stageBestRef.current = { [first.id]: first.startBpm };
     setPlayhead({ bar: 0, slot: -1 });
     lastPlayheadRef.current = { bar: 0, slot: -1 };
-  }, [routine.id, engine]);
 
-  // Keep engine synced with current stage parameters
-  useEffect(() => {
-    engine.setMeasures(stage.measures);
-    engine.setTargetBpm(stage.targetBpm);
-    engine.setLoopBarIndex(loopBarIndex);
-  }, [engine, stage, loopBarIndex]);
+    const nextSwing = lesson.swingAmount ?? 0;
+    setBpm(lesson.startBpm);
+    setSwingAmount(nextSwing);
+    engine.setMeasures(lesson.measures);
+    engine.setLoopBarIndex(null);
+    engine.setBpm(lesson.startBpm);
+    engine.setTargetBpm(lesson.targetBpm);
+    engine.setSwingAmount(nextSwing);
+    maxBpmReachedRef.current = lesson.startBpm;
+  }, [engine, lesson]);
 
+  // Keep engine parameters in sync
   useEffect(() => {
     engine.setBpm(bpm);
-    if (isPlaying) {
-      peakBpmRef.current = Math.max(peakBpmRef.current, bpm);
-      stageBestRef.current[stage.id] = Math.max(stageBestRef.current[stage.id] ?? 0, bpm);
-    }
-  }, [engine, bpm, isPlaying, stage.id]);
+    maxBpmReachedRef.current = Math.max(maxBpmReachedRef.current, bpm);
+  }, [engine, bpm]);
 
   useEffect(() => {
     engine.setSound(sound);
@@ -145,118 +147,78 @@ export function PracticeStudio({
 
   useEffect(() => {
     engine.setBassVolume(bassVolume);
+    if (bassVolume > 0.02) {
+      lastNonZeroGuitarVolsRef.current.bass = bassVolume;
+    }
   }, [engine, bassVolume]);
 
   useEffect(() => {
     engine.setTrebleVolume(trebleVolume);
+    if (trebleVolume > 0.02) {
+      lastNonZeroGuitarVolsRef.current.treble = trebleVolume;
+    }
   }, [engine, trebleVolume]);
 
   useEffect(() => {
     engine.setMetronomeVolume(metronomeVolume);
+    if (metronomeVolume > 0.02) {
+      lastClickVolRef.current = metronomeVolume;
+    }
   }, [engine, metronomeVolume]);
 
   useEffect(() => {
-    engine.setOnBpmRamp((nextBpm) => setBpm(nextBpm));
+    engine.setOnBpmRamp((nextBpm) => {
+      setBpm(nextBpm);
+      maxBpmReachedRef.current = Math.max(maxBpmReachedRef.current, nextBpm);
+    });
     return () => engine.setOnBpmRamp(undefined);
   }, [engine]);
 
-  // Auto-ramp listener via polling engine's internal BPM? Wire callback cleanly via ref
-  const handleSelectStage = useCallback(
-    (nextIndex: number) => {
-      const clamped = Math.max(0, Math.min(routine.stages.length - 1, nextIndex));
-      const targetStage = routine.stages[clamped];
-      setStageIndex(clamped);
-      setLoopBarIndex(null);
-      setBpm(targetStage.startBpm);
-      setSwingAmount(targetStage.swingAmount ?? 0);
-      setStageSecondsLeft(targetStage.durationSeconds);
-
-      let remaining = 0;
-      for (let i = clamped; i < routine.stages.length; i++) {
-        remaining += routine.stages[i].durationSeconds;
-      }
-      setTotalSecondsLeft(remaining);
-      setPlayhead({ bar: 0, slot: -1 });
-      lastPlayheadRef.current = { bar: 0, slot: -1 };
-      engine.setMeasures(targetStage.measures);
-      engine.setBpm(targetStage.startBpm);
-      engine.setTargetBpm(targetStage.targetBpm);
-      engine.setSwingAmount(targetStage.swingAmount ?? 0);
-      engine.setLoopBarIndex(null);
-      if (isPlaying) {
-        engine.restart();
-      }
-    },
-    [routine.stages, engine, isPlaying]
-  );
-
-  // 1-second timer countdown synced to practice session
+  // 1-second elapsed focus timer while playing
   useEffect(() => {
-    if (!timerRunning || sessionComplete) return;
+    if (!isPlaying) return;
     const id = window.setInterval(() => {
-      setTotalSecondsLeft((prev) => {
-        if (prev <= 1) {
-          setTimerRunning(false);
-          engine.stop();
-          setIsPlaying(false);
-          setSessionComplete(true);
-          engine.playStageChime();
-          onCompleteSession(peakBpmRef.current, stageBestRef.current);
-          return 0;
-        }
-        return prev - 1;
-      });
-
-      setStageSecondsLeft((prev) => {
-        if (prev <= 1) {
-          if (autoAdvanceStages && stageIndex < routine.stages.length - 1) {
-            const nextIdx = stageIndex + 1;
-            const nextStage = routine.stages[nextIdx];
-            engine.playStageChime();
-            setStageIndex(nextIdx);
-            setLoopBarIndex(null);
-            setBpm(nextStage.startBpm);
-            setSwingAmount(nextStage.swingAmount ?? 0);
-            engine.setMeasures(nextStage.measures);
-            engine.setBpm(nextStage.startBpm);
-            engine.setTargetBpm(nextStage.targetBpm);
-            engine.setSwingAmount(nextStage.swingAmount ?? 0);
-            engine.setLoopBarIndex(null);
-            return nextStage.durationSeconds;
-          }
-          return 0;
-        }
-        return prev - 1;
-      });
+      setElapsedSec((prev) => prev + 1);
     }, 1000);
-
     return () => window.clearInterval(id);
-  }, [
-    timerRunning,
-    sessionComplete,
-    autoAdvanceStages,
-    stageIndex,
-    routine.stages,
-    engine,
-    onCompleteSession,
-  ]);
+  }, [isPlaying]);
+
+  const flushSessionIfPracticed = useCallback(() => {
+    if (elapsedSec >= 15) {
+      onLogSession({
+        durationSec: elapsedSec,
+        maxBpm: Math.max(maxBpmReachedRef.current, bpm),
+        markCompleted: false,
+      });
+    }
+  }, [elapsedSec, bpm, onLogSession]);
+
+  const handleBack = useCallback(() => {
+    flushSessionIfPracticed();
+    engine.stop();
+    setIsPlaying(false);
+    onBack();
+  }, [flushSessionIfPracticed, engine, onBack]);
+
+  const handleNavigateLesson = useCallback(
+    (target: ThumbLesson) => {
+      flushSessionIfPracticed();
+      onSelectLesson(target);
+    },
+    [flushSessionIfPracticed, onSelectLesson]
+  );
 
   const handleTogglePlay = useCallback(() => {
     if (isPlaying) {
       engine.stop();
       setIsPlaying(false);
-      setTimerRunning(false);
+      setPlayhead({ bar: 0, slot: -1 });
+      lastPlayheadRef.current = { bar: 0, slot: -1 };
     } else {
-      setSessionComplete(false);
-      peakBpmRef.current = Math.max(peakBpmRef.current, bpm);
-      stageBestRef.current[stage.id] = Math.max(stageBestRef.current[stage.id] ?? 0, bpm);
       engine.start();
       setIsPlaying(true);
-      if (totalSecondsLeft > 0) {
-        setTimerRunning(true);
-      }
     }
-  }, [isPlaying, engine, bpm, stage.id, totalSecondsLeft]);
+  }, [isPlaying, engine]);
 
   const handleRestart = useCallback(() => {
     engine.restart();
@@ -264,40 +226,46 @@ export function PracticeStudio({
     lastPlayheadRef.current = { bar: 0, slot: -1 };
   }, [engine]);
 
-  const handleResetTimer = () => {
-    engine.stop();
-    setIsPlaying(false);
-    setTimerRunning(false);
-    setSessionComplete(false);
-    setStageIndex(0);
-    setStageSecondsLeft(routine.stages[0].durationSeconds);
-    setTotalSecondsLeft(600);
-    setBpm(routine.stages[0].startBpm);
-    setSwingAmount(routine.stages[0].swingAmount ?? 0);
+  const handleLoopBarChange = (barIdx: number | null) => {
+    setLoopBarIndex(barIdx);
+    engine.setLoopBarIndex(barIdx);
   };
 
-  const handleManualComplete = () => {
-    engine.stop();
-    setIsPlaying(false);
-    setTimerRunning(false);
-    setSessionComplete(true);
-    engine.playStageChime();
-    onCompleteSession(peakBpmRef.current, stageBestRef.current);
+  const handleMasteryClick = useCallback(() => {
+    if (!isCompleted) {
+      if (elapsedSec >= 5) {
+        onLogSession({
+          durationSec: elapsedSec,
+          maxBpm: Math.max(maxBpmReachedRef.current, bpm),
+          markCompleted: true,
+        });
+      } else {
+        onToggleCompleted();
+      }
+      engine.playStageChime();
+      setJustMasteredBanner(true);
+    } else {
+      onToggleCompleted();
+      setJustMasteredBanner(false);
+    }
+  }, [isCompleted, elapsedSec, bpm, onLogSession, onToggleCompleted, engine]);
+
+  const handleSavePb = () => {
+    onSavePersonalBest(bpm);
+    setPbSavedToast(true);
+    window.setTimeout(() => setPbSavedToast(false), 1800);
   };
 
   const handleVisualFrame = useCallback((snap: AudioVisualSnapshot) => {
     const nextBar = snap.isRunning ? snap.activeBarIndex : 0;
-    const nextSlot = snap.isRunning ? snap.activeSlotIndex : -1;
-    if (
-      lastPlayheadRef.current.bar !== nextBar ||
-      lastPlayheadRef.current.slot !== nextSlot
-    ) {
+    const nextSlot = snap.isRunning && !snap.isCountIn ? snap.activeSlotIndex : -1;
+    if (lastPlayheadRef.current.bar !== nextBar || lastPlayheadRef.current.slot !== nextSlot) {
       lastPlayheadRef.current = { bar: nextBar, slot: nextSlot };
       setPlayhead({ bar: nextBar, slot: nextSlot });
     }
   }, []);
 
-  // Keyboard shortcuts for hands-on guitar practice
+  // Keyboard shortcuts matching Single-Lesson Mastery Handoff Guide
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
@@ -307,235 +275,283 @@ export function PracticeStudio({
       ) {
         return;
       }
+      const key = e.key.toLowerCase();
       if (e.code === 'Space') {
         e.preventDefault();
         handleTogglePlay();
-      } else if (e.key === '[') {
-        setBpm((prev) => clampBpm(prev - 2));
-      } else if (e.key === ']') {
+      } else if (key === 'c') {
+        e.preventDefault();
+        handleMasteryClick();
+      } else if (e.key === 'ArrowLeft' && prevLesson) {
+        e.preventDefault();
+        handleNavigateLesson(prevLesson);
+      } else if (e.key === 'ArrowRight' && nextLesson) {
+        e.preventDefault();
+        handleNavigateLesson(nextLesson);
+      } else if (e.key === 'ArrowUp' || e.key === ']') {
+        e.preventDefault();
         setBpm((prev) => clampBpm(prev + 2));
-      } else if (e.key.toLowerCase() === 'r') {
+      } else if (e.key === 'ArrowDown' || e.key === '[') {
+        e.preventDefault();
+        setBpm((prev) => clampBpm(prev - 2));
+      } else if (key === 'r') {
         handleRestart();
-      } else if (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4') {
-        const idx = Number(e.key) - 1;
-        if (idx < routine.stages.length) handleSelectStage(idx);
-      } else if (e.key.toLowerCase() === 'b') {
+      } else if (key === 'g') {
+        // Toggle guitar reference audio on/off
+        if (bassVolume > 0.02 || trebleVolume > 0.02) {
+          setBassVolume(0);
+          setTrebleVolume(0);
+        } else {
+          setBassVolume(lastNonZeroGuitarVolsRef.current.bass || 0.88);
+          setTrebleVolume(lastNonZeroGuitarVolsRef.current.treble || 0.88);
+        }
+      } else if (key === 'm') {
+        // Mute / unmute click
+        if (metronomeVolume > 0.02) {
+          setMetronomeVolume(0);
+        } else {
+          setMetronomeVolume(lastClickVolRef.current || 0.62);
+        }
+      } else if (key === 'b') {
         setVoiceMixMode('bass-only');
-      } else if (e.key.toLowerCase() === 't') {
+      } else if (key === 't') {
         setVoiceMixMode('treble-only');
-      } else if (e.key.toLowerCase() === 'm') {
+      } else if (key === 'v') {
         setVoiceMixMode('both');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleTogglePlay, handleRestart, handleSelectStage, routine.stages.length]);
+  }, [
+    handleTogglePlay,
+    handleMasteryClick,
+    handleNavigateLesson,
+    handleRestart,
+    prevLesson,
+    nextLesson,
+    bassVolume,
+    trebleVolume,
+    metronomeVolume,
+  ]);
 
-  const elapsedPct = Math.min(100, Math.max(0, ((600 - totalSecondsLeft) / 600) * 100));
+  const elapsedPct = Math.min(
+    100,
+    Math.round((elapsedSec / Math.max(1, lesson.recommendedDurationSec)) * 100)
+  );
+  const canSavePb = bpm > (personalBestBpm ?? 0);
 
   return (
     <div className="space-y-4">
-      {/* Routine Header & Timeboxed 10:00 Bar */}
+      {/* Focused Single-Lesson Header */}
       <div className="rounded-2xl border border-[#2d2621] bg-[#1a1613]/95 p-4 shadow-xl shadow-black/35">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="min-w-0 flex-1">
-            <div className="mb-1.5 flex flex-wrap items-center gap-2">
-              <span
-                className="rounded-md px-2 py-0.5 font-mono text-[11px] font-bold text-[#0d0b0a]"
-                style={{ backgroundColor: pillar.accentColor }}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#241e1a] pb-3">
+          {/* Left: Back + Breadcrumb */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleBack}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#2d2621] bg-[#14100d] px-3 py-1.5 text-xs font-semibold text-[#d6c9bc] transition hover:border-[#fbbf24]/50 hover:text-[#f5efe6]"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>Lessons</span>
+            </button>
+
+            <span className="font-mono text-[11px] font-semibold text-[#a79889]">
+              Lesson #{lesson.lessonNumber} of {totalLessonCount}
+            </span>
+
+            <span
+              className="rounded-md px-2 py-0.5 font-mono text-[10px] font-bold text-[#0d0b0a]"
+              style={{ backgroundColor: pillar.accentColor }}
+            >
+              {pillar.shortLabel}
+            </span>
+
+            <span className="hidden text-xs text-[#8e7f72] md:inline">
+              {lesson.moduleCode} · {lesson.moduleTitle} ({lesson.partNumber}/4)
+            </span>
+          </div>
+
+          {/* Right: Prev / Next + Favorite + Primary Mastery Check-Off */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={!prevLesson}
+                onClick={() => prevLesson && handleNavigateLesson(prevLesson)}
+                className="inline-flex items-center gap-1 rounded-xl border border-[#2d2621] bg-[#14100d] px-2.5 py-1.5 text-xs font-semibold text-[#d6c9bc] transition hover:border-[#fbbf24]/50 disabled:opacity-30"
+                title="Previous lesson (←)"
               >
-                {routine.code}
-              </span>
-              <span className="rounded-md border border-[#2d2621] bg-[#14100d] px-2 py-0.5 text-[11px] font-medium text-[#c7b9aa]">
-                {pillar.label}
-              </span>
+                <ChevronLeft className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Prev</span>
+              </button>
+              <button
+                type="button"
+                disabled={!nextLesson}
+                onClick={() => nextLesson && handleNavigateLesson(nextLesson)}
+                className="inline-flex items-center gap-1 rounded-xl border border-[#2d2621] bg-[#14100d] px-2.5 py-1.5 text-xs font-semibold text-[#d6c9bc] transition hover:border-[#fbbf24]/50 disabled:opacity-30"
+                title="Next lesson (→)"
+              >
+                <span className="hidden sm:inline">Next</span>
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={onToggleFavorite}
+              className={`rounded-xl border p-2 transition ${
+                isFavorite
+                  ? 'border-[#fbbf24]/60 bg-[#fbbf24]/15 text-[#fbbf24]'
+                  : 'border-[#2d2621] bg-[#14100d] text-[#9c8d7f] hover:text-[#f5efe6]'
+              }`}
+              title={isFavorite ? 'Remove from saved' : 'Save lesson'}
+            >
+              <Heart className={`h-4 w-4 ${isFavorite ? 'fill-current' : ''}`} />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleMasteryClick}
+              className={`inline-flex items-center gap-2 rounded-xl border px-4 py-2 text-xs font-bold transition ${
+                isCompleted
+                  ? 'border-[#34d399] bg-[#34d399] text-[#0d0b0a] shadow-[0_0_18px_rgba(52,211,153,0.4)] hover:bg-[#6ee7b7]'
+                  : 'border-[#34d399]/65 bg-[#34d399]/12 text-[#a7f3d0] hover:bg-[#34d399]/24'
+              }`}
+              title="Toggle mastery check-off (C)"
+            >
+              {isCompleted ? (
+                <>
+                  <Check className="h-4 w-4 stroke-[3]" />
+                  <span>Mastered</span>
+                </>
+              ) : (
+                <>
+                  <Circle className="h-3.5 w-3.5" />
+                  <span>Mark as Mastered</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Title Row + Metadata + Elapsed Focus Timer */}
+        <div className="mt-3 flex flex-wrap items-start justify-between gap-4">
+          <div className="min-w-0 flex-1">
+            <h1 className="text-xl font-bold tracking-tight text-[#f5efe6] sm:text-2xl">
+              {lesson.title}
+            </h1>
+            <div className="mt-1.5 flex flex-wrap items-center gap-2.5 text-xs">
               <span className="inline-flex items-center gap-0.5 rounded-md border border-[#2d2621] bg-[#14100d] px-2 py-0.5">
                 {Array.from({ length: 5 }).map((_, i) => (
                   <Star
                     key={i}
                     className={`h-3 w-3 ${
-                      i < routine.difficulty
+                      i < lesson.difficulty
                         ? 'fill-[#fbbf24] text-[#fbbf24]'
                         : 'text-[#3a312a]'
                     }`}
                   />
                 ))}
               </span>
-              <span className="font-mono text-[11px] text-[#9c8d7f]">
-                {routine.keySignature}
+              <span className="font-mono text-[11px] text-[#c7b9aa]">
+                {lesson.keySignature}
               </span>
-              {routineProgress?.bestBpm ? (
-                <span className="rounded-md border border-[#34d399]/35 bg-[#34d399]/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#a7f3d0]">
-                  PB {routineProgress.bestBpm} BPM
+              <span className="rounded-md border border-[#34d399]/35 bg-[#34d399]/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-[#a7f3d0]">
+                {lesson.thumbPattern}
+              </span>
+              <span className="font-mono text-[11px] text-[#a79889]">
+                Target <span className="font-bold text-[#fde68a]">{lesson.targetBpm} BPM</span>
+              </span>
+              {personalBestBpm ? (
+                <span className="inline-flex items-center gap-1 rounded-md border border-[#fbbf24]/35 bg-[#fbbf24]/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#fde68a]">
+                  <Trophy className="h-3 w-3" />
+                  PB {personalBestBpm} BPM
                 </span>
               ) : null}
+              {canSavePb && (
+                <button
+                  type="button"
+                  onClick={handleSavePb}
+                  className="rounded-md border border-[#fbbf24]/60 bg-[#fbbf24]/20 px-2 py-0.5 font-mono text-[10px] font-bold text-[#fde68a] transition hover:bg-[#fbbf24]/30"
+                >
+                  {pbSavedToast ? 'PB Saved!' : `Save PB (${bpm})`}
+                </button>
+              )}
             </div>
-            <h1 className="text-xl font-bold tracking-tight text-[#f5efe6] sm:text-2xl">
-              {routine.title}
-            </h1>
-            <p className="mt-1 max-w-3xl text-sm text-[#a79889]">{routine.description}</p>
           </div>
 
-          {/* 10:00 Timebox Controls */}
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="flex items-center gap-3 rounded-xl border border-[#2d2621] bg-[#14100d] px-3.5 py-2">
-              <Clock className="h-4 w-4 text-[#fbbf24]" />
-              <div>
-                <div className="text-[9px] font-semibold tracking-[0.14em] text-[#8e7f72] uppercase">
-                  10:00 Timebox
-                </div>
-                <div className="tabular-nums font-mono text-xl font-bold leading-none text-[#f5efe6]">
-                  {formatTimeMMSS(totalSecondsLeft)}
-                </div>
+          {/* Calm Elapsed Focus Timer (no auto-jump) */}
+          <div className="flex items-center gap-3 rounded-xl border border-[#2d2621] bg-[#14100d] px-3.5 py-2">
+            <Timer className="h-4 w-4 text-[#fbbf24]" />
+            <div>
+              <div className="text-[9px] font-semibold tracking-[0.14em] text-[#8e7f72] uppercase">
+                Focus Elapsed
               </div>
-              <button
-                type="button"
-                onClick={() => setTimerRunning((v) => !v)}
-                className="rounded-lg border border-[#3a312a] bg-[#211b17] p-1.5 text-[#fde68a] hover:border-[#fbbf24]/60"
-                title={timerRunning ? 'Pause timer' : 'Resume timer'}
-              >
-                {timerRunning ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-              </button>
-              <button
-                type="button"
-                onClick={handleResetTimer}
-                className="rounded-lg border border-[#2d2621] bg-[#1a1613] p-1.5 text-[#9c8d7f] hover:text-[#f5efe6]"
-                title="Reset 10-minute session"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-              </button>
+              <div className="tabular-nums font-mono text-base font-bold leading-tight text-[#f5efe6]">
+                {formatTimeMMSS(elapsedSec)}{' '}
+                <span className="text-[11px] font-normal text-[#8e7f72]">
+                  / rec {formatTimeMMSS(lesson.recommendedDurationSec)}
+                </span>
+              </div>
+              <div className="mt-1 h-1 w-28 overflow-hidden rounded-full bg-[#241e1a]">
+                <div
+                  className="h-full rounded-full bg-[#34d399] transition-all duration-500"
+                  style={{ width: `${elapsedPct}%` }}
+                />
+              </div>
             </div>
-
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={onToggleFavorite}
-                className={`rounded-xl border p-2.5 transition ${
-                  isFavorite
-                    ? 'border-[#fbbf24]/60 bg-[#fbbf24]/15 text-[#fbbf24]'
-                    : 'border-[#2d2621] bg-[#14100d] text-[#9c8d7f] hover:text-[#f5efe6]'
-                }`}
-                title="Save routine to favorites"
-              >
-                <Heart className={`h-4 w-4 ${isFavorite ? 'fill-current' : ''}`} />
-              </button>
-              <button
-                type="button"
-                onClick={onOpenLibrary}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[#2d2621] bg-[#14100d] px-3 py-2 text-xs font-semibold text-[#d6c9bc] hover:border-[#fbbf24]/45 hover:text-[#f5efe6]"
-              >
-                <Library className="h-3.5 w-3.5" />
-                <span>Library</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleManualComplete}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[#34d399]/50 bg-[#34d399]/15 px-3 py-2 text-xs font-semibold text-[#a7f3d0] hover:bg-[#34d399]/25"
-              >
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                <span>Log Done</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => setElapsedSec(0)}
+              className="rounded-lg border border-[#2d2621] bg-[#1a1613] p-1.5 text-[#9c8d7f] hover:text-[#f5efe6]"
+              title="Reset elapsed timer"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+            </button>
           </div>
-        </div>
-
-        {/* 10-Minute Overall Progress Bar */}
-        <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-[#241e1a]">
-          <div
-            className="h-full rounded-full bg-gradient-to-r from-[#34d399] via-[#fbbf24] to-[#38bdf8] transition-all duration-500"
-            style={{ width: `${elapsedPct}%` }}
-          />
-        </div>
-
-        {/* 4 Progressive Stages Timeline */}
-        <div className="mt-3 grid grid-cols-2 gap-2 lg:grid-cols-4">
-          {routine.stages.map((st, idx) => {
-            const active = idx === stageIndex;
-            const completed = idx < stageIndex || sessionComplete;
-            return (
-              <button
-                key={st.id}
-                type="button"
-                onClick={() => handleSelectStage(idx)}
-                className={`flex flex-col rounded-xl border p-2.5 text-left transition ${
-                  active
-                    ? 'border-[#fbbf24]/70 bg-[#241d15] shadow-[0_0_16px_rgba(251,191,36,0.12)]'
-                    : completed
-                      ? 'border-[#34d399]/35 bg-[#121a16] text-[#a7f3d0]'
-                      : 'border-[#2d2621] bg-[#14100d] text-[#9c8d7f] hover:border-[#3a312a]'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[10px] font-bold tracking-wider uppercase">
-                    Stage {idx + 1}
-                  </span>
-                  <span className="font-mono text-[10px]">
-                    {active ? formatTimeMMSS(stageSecondsLeft) : formatTimeMMSS(st.durationSeconds)}
-                  </span>
-                </div>
-                <div className="mt-0.5 truncate text-xs font-semibold text-[#f5efe6]">
-                  {st.title}
-                </div>
-                <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-[#8e7f72]">
-                  <span>
-                    {st.startBpm}→{st.targetBpm} BPM
-                  </span>
-                  {active && (
-                    <span className="text-[#fbbf24]">
-                      {st.swingAmount ? 'Swing' : 'Straight'}
-                    </span>
-                  )}
-                </div>
-              </button>
-            );
-          })}
         </div>
       </div>
 
-      {/* Session Complete Celebration Banner */}
-      {sessionComplete && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#34d399]/55 bg-[#0f241c] p-4 shadow-lg">
-          <div className="flex items-center gap-3">
-            <Sparkles className="h-6 w-6 text-[#34d399]" />
-            <div>
-              <h2 className="text-base font-bold text-[#ecfdf5]">
-                10-Minute Session Logged! ({routine.code})
-              </h2>
-              <p className="text-xs text-[#a7f3d0]">
-                Peak tempo reached: <span className="font-mono font-bold">{peakBpmRef.current} BPM</span>. Streak and personal best updated.
-              </p>
-            </div>
+      {/* Post-Mastery Confirmation Banner */}
+      {justMasteredBanner && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#34d399]/60 bg-[#0f241c] px-4 py-3 shadow-lg">
+          <div className="flex items-center gap-2.5">
+            <CheckCircle2 className="h-5 w-5 text-[#34d399]" />
+            <span className="text-sm font-semibold text-[#ecfdf5]">
+              Lesson #{lesson.lessonNumber} mastered! Ready for the next drill?
+            </span>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={handleResetTimer}
-              className="rounded-xl border border-[#34d399]/40 bg-[#143026] px-3 py-1.5 text-xs font-semibold text-[#d1fae5]"
+              onClick={handleBack}
+              className="rounded-xl border border-[#34d399]/40 bg-[#143026] px-3 py-1.5 text-xs font-semibold text-[#d1fae5] hover:bg-[#1a3e31]"
             >
-              Repeat Routine
+              Back to Checklist
             </button>
-            {onNextRoutine && (
+            {nextLesson && (
               <button
                 type="button"
-                onClick={onNextRoutine}
-                className="inline-flex items-center gap-1 rounded-xl bg-[#34d399] px-3.5 py-1.5 text-xs font-bold text-[#0d0b0a] hover:bg-[#6ee7b7]"
+                onClick={() => handleNavigateLesson(nextLesson)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#34d399] px-3.5 py-1.5 text-xs font-bold text-[#0d0b0a] hover:bg-[#6ee7b7]"
               >
-                <span>Next Routine</span>
-                <ChevronRight className="h-4 w-4" />
+                <span className="max-w-[240px] truncate">Next: {nextLesson.title}</span>
+                <ChevronRight className="h-4 w-4 shrink-0" />
               </button>
             )}
           </div>
         </div>
       )}
 
-      {/* Main Studio Grid: Pendulum Metronome + Tab & Coaching */}
+      {/* Main Studio Grid: Pendulum Metronome + Coaching & Dual-Voice Tab */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* Left: 150° Sweeping Pendulum Console */}
+        {/* Left: Exact 150° Sweeping Pendulum Console */}
         <div className="lg:col-span-5 xl:col-span-4">
           <PendulumMetronome
             engine={engine}
             bpm={bpm}
-            targetBpm={stage.targetBpm}
+            targetBpm={lesson.targetBpm}
             isPlaying={isPlaying}
             sound={sound}
             subdivision={subdivision}
@@ -547,7 +563,7 @@ export function PracticeStudio({
             trebleVolume={trebleVolume}
             metronomeVolume={metronomeVolume}
             onTogglePlay={handleTogglePlay}
-            onBpmChange={setBpm}
+            onBpmChange={(next) => setBpm(clampBpm(next))}
             onSoundChange={setSound}
             onSubdivisionChange={setSubdivision}
             onSwingChange={setSwingAmount}
@@ -562,27 +578,21 @@ export function PracticeStudio({
           />
         </div>
 
-        {/* Right: Coaching Cue + Guitar Pro Dual-Voice Tab */}
+        {/* Right: Coaching Cue + Speed Presets + Playable Guitar Pro Tab */}
         <div className="space-y-4 lg:col-span-7 xl:col-span-8">
-          {/* Active Stage Coaching Strip */}
           <div className="rounded-2xl border border-[#2d2621] bg-[#1a1613]/95 p-4 shadow-xl shadow-black/35">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="rounded-md bg-[#fbbf24]/20 px-2 py-0.5 font-mono text-[10px] font-bold tracking-wider text-[#fde68a] uppercase">
-                    Stage {stageIndex + 1} / {routine.stages.length}
-                  </span>
-                  <span className="rounded-md border border-[#34d399]/35 bg-[#34d399]/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#a7f3d0]">
-                    {stage.thumbPattern}
-                  </span>
+              <div className="flex items-start gap-2.5 flex-1">
+                <Zap className="mt-0.5 h-4 w-4 shrink-0 text-[#fbbf24]" />
+                <div className="text-xs leading-relaxed text-[#d6c9bc]">
+                  {lesson.focusCue}
                 </div>
-                <h2 className="mt-1 text-lg font-bold text-[#f5efe6]">{stage.title}</h2>
               </div>
 
-              {/* Speed Presets + Stage Nav */}
-              <div className="flex flex-wrap items-center gap-1.5">
+              {/* Speed Presets */}
+              <div className="flex items-center gap-1.5">
                 {[0.75, 0.85, 1].map((mult) => {
-                  const presetBpm = clampBpm(stage.targetBpm * mult);
+                  const presetBpm = clampBpm(lesson.targetBpm * mult);
                   return (
                     <button
                       key={mult}
@@ -598,52 +608,17 @@ export function PracticeStudio({
                     </button>
                   );
                 })}
-                <button
-                  type="button"
-                  disabled={stageIndex === 0}
-                  onClick={() => handleSelectStage(stageIndex - 1)}
-                  className="rounded-lg border border-[#2d2621] bg-[#14100d] p-1.5 text-[#c7b9aa] hover:border-[#fbbf24]/50 disabled:opacity-30"
-                  title="Previous stage"
-                >
-                  <ChevronLeft className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  disabled={stageIndex >= routine.stages.length - 1}
-                  onClick={() => handleSelectStage(stageIndex + 1)}
-                  className="rounded-lg border border-[#2d2621] bg-[#14100d] p-1.5 text-[#c7b9aa] hover:border-[#fbbf24]/50 disabled:opacity-30"
-                  title="Next stage"
-                >
-                  <ChevronRight className="h-4 w-4" />
-                </button>
               </div>
-            </div>
-
-            <div className="mt-2.5 flex items-start gap-2.5 rounded-xl border border-[#2d2621] bg-[#14100d] px-3 py-2.5">
-              <Zap className="mt-0.5 h-4 w-4 shrink-0 text-[#fbbf24]" />
-              <div className="flex-1 text-xs leading-relaxed text-[#d6c9bc]">
-                {stage.focusCue}
-              </div>
-              <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[10px] font-semibold tracking-wider text-[#8e7f72] uppercase">
-                <input
-                  type="checkbox"
-                  checked={autoAdvanceStages}
-                  onChange={(e) => setAutoAdvanceStages(e.target.checked)}
-                  className="accent-[#34d399]"
-                />
-                <span>Auto-Next</span>
-              </label>
             </div>
           </div>
 
-          {/* Playable Guitar Pro Dual-Voice Tablature */}
           <GuitarProTabView
-            measures={stage.measures}
+            measures={lesson.measures}
             activeBarIndex={playhead.bar}
             activeSlotIndex={playhead.slot}
             loopBarIndex={loopBarIndex}
             isPlaying={isPlaying}
-            onLoopBarChange={setLoopBarIndex}
+            onLoopBarChange={handleLoopBarChange}
             onTogglePlay={handleTogglePlay}
           />
 
@@ -657,16 +632,22 @@ export function PracticeStudio({
                 Play/Pause
               </span>
               <span>
-                <kbd className="rounded bg-[#211b17] px-1.5 py-0.5 font-mono text-[10px] text-[#d6c9bc]">
-                  [ / ]
+                <kbd className="rounded bg-[#211b17] px-1.5 py-0.5 font-mono text-[10px] text-[#34d399]">
+                  C
                 </kbd>{' '}
-                BPM ±2
+                Mastered
               </span>
               <span>
                 <kbd className="rounded bg-[#211b17] px-1.5 py-0.5 font-mono text-[10px] text-[#d6c9bc]">
-                  1–4
+                  ← / →
                 </kbd>{' '}
-                Stage
+                Prev/Next
+              </span>
+              <span>
+                <kbd className="rounded bg-[#211b17] px-1.5 py-0.5 font-mono text-[10px] text-[#d6c9bc]">
+                  ↑ / ↓
+                </kbd>{' '}
+                BPM ±2
               </span>
               <span>
                 <kbd className="rounded bg-[#211b17] px-1.5 py-0.5 font-mono text-[10px] text-[#d6c9bc]">
@@ -676,18 +657,26 @@ export function PracticeStudio({
               </span>
             </div>
             <span>
-              <kbd className="rounded bg-[#211b17] px-1.5 py-0.5 font-mono text-[10px] text-[#34d399]">
-                B
+              <kbd className="rounded bg-[#211b17] px-1.5 py-0.5 font-mono text-[10px] text-[#fde68a]">
+                G
               </kbd>{' '}
-              Bass •{' '}
+              Guitar •{' '}
               <kbd className="rounded bg-[#211b17] px-1.5 py-0.5 font-mono text-[10px] text-[#38bdf8]">
-                T
-              </kbd>{' '}
-              Treble •{' '}
-              <kbd className="rounded bg-[#211b17] px-1.5 py-0.5 font-mono text-[10px] text-[#fbbf24]">
                 M
               </kbd>{' '}
-              Mix
+              Mute Click •{' '}
+              <kbd className="rounded bg-[#211b17] px-1.5 py-0.5 font-mono text-[10px] text-[#34d399]">
+                B
+              </kbd>
+              /
+              <kbd className="rounded bg-[#211b17] px-1.5 py-0.5 font-mono text-[10px] text-[#38bdf8]">
+                T
+              </kbd>
+              /
+              <kbd className="rounded bg-[#211b17] px-1.5 py-0.5 font-mono text-[10px] text-[#fbbf24]">
+                V
+              </kbd>{' '}
+              Voice
             </span>
           </div>
         </div>

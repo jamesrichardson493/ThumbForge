@@ -32,6 +32,8 @@ export type PillarId =
   | 'polyrhythm'
   | 'walking';
 
+export type AppView = 'library' | 'studio' | 'lab' | 'progress';
+
 export interface TabNote {
   string: GuitarString;
   fret: number; // -1 allowed only when technique === 'slap'
@@ -80,6 +82,32 @@ export interface Routine {
   stages: ExerciseStage[];
 }
 
+/**
+ * Flattened standalone single-topic lesson derived from parent routine stages.
+ * One lesson owns one focused practice screen and can be checked off individually.
+ */
+export interface ThumbLesson {
+  id: string; // stable stage-level ID e.g. 'bc-01-s1'
+  lessonNumber: number; // 1..120 sequential curriculum order
+  moduleId: string; // parent routine ID e.g. 'bc-01'
+  moduleCode: string; // e.g. 'BC-01'
+  moduleTitle: string;
+  moduleDescription: string;
+  partNumber: 1 | 2 | 3 | 4;
+  pillar: PillarId;
+  difficulty: 1 | 2 | 3 | 4 | 5;
+  title: string;
+  keySignature: string;
+  tuning: string;
+  startBpm: number;
+  targetBpm: number;
+  recommendedDurationSec: number;
+  swingAmount?: number;
+  focusCue: string;
+  thumbPattern: string;
+  measures: TabMeasure[];
+}
+
 export interface PillarMeta {
   id: PillarId;
   label: string;
@@ -95,31 +123,22 @@ export interface AutoRampConfig {
   everyBars: number;
 }
 
-export interface SessionRecord {
+export interface PracticeSessionRecord {
   id: string;
-  routineId: string;
-  routineCode: string;
-  routineTitle: string;
-  completedAt: string; // ISO string
-  durationSeconds: number;
-  peakBpm: number;
+  lessonId: string;
+  dateIso: string; // YYYY-MM-DD
+  timestamp: number;
+  durationSec: number;
+  maxBpm: number;
+  completedFull: boolean; // true when checked off as mastered during session
 }
 
-export interface RoutineProgress {
-  completedCount: number;
-  bestBpm: number;
-  stageBestBpm: Record<string, number>;
-  lastPracticedAt: string;
-}
-
-export interface ThumbForgeProgress {
-  version: number;
-  totalMinutes: number;
-  totalSessions: number;
-  currentStreak: number;
-  longestStreak: number;
-  lastPracticeDate: string | null; // YYYY-MM-DD
-  favorites: string[];
-  routines: Record<string, RoutineProgress>;
-  recentSessions: SessionRecord[];
+export interface ProgressState {
+  personalBests: Record<string, number>; // keyed by lesson.id
+  completedLessonIds: string[];          // check-off source of truth
+  favoriteLessonIds: string[];
+  totalPracticeSec: number;
+  sessions: PracticeSessionRecord[];
+  streakDays: number;
+  lastPracticeDate: string | null;
 }
