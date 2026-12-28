@@ -11,7 +11,7 @@ import {
 import type { ProgressState } from '../types/thumb';
 import { ALL_LESSONS, getLessonById, PILLARS } from '../data/routines';
 import { formatTimeMMSS } from '../audio/metronomeMath';
-import { exportProgressJson, importProgressJson } from '../utils/storage';
+import { exportProgressJson, importAndMergeProgressJson } from '../utils/storage';
 
 interface ProgressViewProps {
   progress: ProgressState;
@@ -66,11 +66,16 @@ export function ProgressView({
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const next = importProgressJson(String(reader.result));
-        onImportProgress(next);
-        setImportStatus('Backup imported cleanly.');
-      } catch {
-        setImportStatus('Could not parse backup JSON file.');
+        const merged = importAndMergeProgressJson(progress, String(reader.result));
+        const added = merged.completedLessonIds.length - progress.completedLessonIds.length;
+        onImportProgress(merged);
+        setImportStatus(
+          `Merged backup: ${merged.completedLessonIds.length} mastered lessons (${added >= 0 ? `+${added}` : added} new).`
+        );
+      } catch (err) {
+        setImportStatus(
+          err instanceof Error ? err.message : 'Could not parse backup JSON file.'
+        );
       }
     };
     reader.readAsText(file);
@@ -155,7 +160,7 @@ export function ProgressView({
               className="inline-flex items-center gap-1.5 rounded-lg border border-[#2d2621] bg-[#14100d] px-3 py-1.5 text-xs font-semibold text-[#d6c9bc] hover:border-[#34d399]/50"
             >
               <Upload className="h-3.5 w-3.5" />
-              <span>Import JSON</span>
+              <span>Import / Merge JSON</span>
             </button>
             <input
               ref={fileInputRef}

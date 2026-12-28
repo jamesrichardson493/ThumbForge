@@ -1,6 +1,111 @@
 import type { PracticeSessionRecord, ProgressState } from '../types/thumb';
 
 export const STORAGE_KEY = 'thumbforge_progress_v1';
+export const APP_ID = 'thumbforge';
+
+function computeStreakEndingAt(dateKeys: Set<string>, endDate: string | null): number {
+  if (!endDate || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) return 0;
+  const valid = new Set(Array.from(dateKeys).filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k)));
+  if (!valid.has(endDate)) return 0;
+  const [y, m, d] = endDate.split('-').map(Number);
+  const cursor = new Date(y, m - 1, d);
+  let streak = 0;
+  while (valid.has(getTodayIso(cursor))) {
+    streak += 1;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return streak;
+}
+
+function sessionKey(s: PracticeSessionRecord): string {
+  return s.id && s.id.trim() !== '' ? s.id : `${s.lessonId}|${s.timestamp}`;
+}
+
+export function mergeProgressStates(
+  existing: ProgressState,
+  incoming: ProgressState
+): ProgressState {
+  const completedLessonIds = Array.from(
+    new Set([...existing.completedLessonIds, ...incoming.completedLessonIds])
+  );
+  const favoriteLessonIds = Array.from(
+    new Set([...existing.favoriteLessonIds, ...incoming.favoriteLessonIds])
+  );
+
+  const personalBests: Record<string, number> = {};
+  for (const src of [existing.personalBests, incoming.personalBests]) {
+    for (const [key, val] of Object.entries(src)) {
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+        personalBests[key] = Math.max(personalBests[key] ?? 0, Math.round(val));
+      }
+    }
+  }
+
+  const sessionMap = new Map<string, PracticeSessionRecord>();
+  const existingKeys = new Set<string>();
+  for (const s of existing.sessions) {
+    const k = sessionKey(s);
+    existingKeys.add(k);
+    sessionMap.set(k, s);
+  }
+
+  let addedSec = 0;
+  for (const s of incoming.sessions) {
+    const k = sessionKey(s);
+    const prev = sessionMap.get(k);
+    if (!prev) {
+      sessionMap.set(k, s);
+      if (!existingKeys.has(k)) {
+        addedSec += Math.max(0, Math.floor(s.durationSec));
+      }
+    } else {
+      sessionMap.set(k, {
+        ...prev,
+        durationSec: Math.max(prev.durationSec, s.durationSec),
+        maxBpm: Math.max(prev.maxBpm, s.maxBpm),
+        completedFull: prev.completedFull || s.completedFull,
+        timestamp: Math.max(prev.timestamp, s.timestamp),
+        dateIso: prev.dateIso >= s.dateIso ? prev.dateIso : s.dateIso,
+      });
+    }
+  }
+
+  const sessions = Array.from(sessionMap.values())
+    .sort((a, b) => {
+      if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp;
+      return b.dateIso.localeCompare(a.dateIso);
+    })
+    .slice(0, 120);
+
+  const totalPracticeSec = Math.max(
+    existing.totalPracticeSec + addedSec,
+    incoming.totalPracticeSec
+  );
+
+  const dateKeys = new Set<string>();
+  if (existing.lastPracticeDate) dateKeys.add(existing.lastPracticeDate);
+  if (incoming.lastPracticeDate) dateKeys.add(incoming.lastPracticeDate);
+  for (const s of sessionMap.values()) {
+    if (s.dateIso) dateKeys.add(s.dateIso);
+  }
+
+  const validDates = Array.from(dateKeys)
+    .filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k))
+    .sort();
+  const lastPracticeDate = validDates.length > 0 ? validDates[validDates.length - 1] : null;
+  const computedStreak = computeStreakEndingAt(dateKeys, lastPracticeDate);
+  const streakDays = Math.max(existing.streakDays, incoming.streakDays, computedStreak);
+
+  return {
+    personalBests,
+    completedLessonIds,
+    favoriteLessonIds,
+    totalPracticeSec,
+    sessions,
+    streakDays,
+    lastPracticeDate,
+  };
+}
 
 const STAGE_SUFFIXES = ['s1', 's2', 's3', 's4'] as const;
 
@@ -382,13 +487,31 @@ export function recordLessonSession(
 }
 
 export function exportProgressJson(state: ProgressState): string {
-  return JSON.stringify(state, null, 2);
+  return JSON.stringify({ ...state, appId: APP_ID }, null, 2);
 }
 
 export function importProgressJson(jsonText: string): ProgressState {
-  const parsed = JSON.parse(jsonText) as LegacyProgressInput;
-  if (!parsed || typeof parsed !== 'object') {
+  const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Invalid backup JSON');
   }
-  return mergeProgress(parsed);
+  if (parsed.bundleType === 'guitar-practice-hub-backup') {
+    const apps = parsed.apps;
+    if (!apps || typeof apps !== 'object' || Array.isArray(apps)) {
+      throw new Error('Invalid Guitar Practice Hub backup file.');
+    }
+    const slice = (apps as Record<string, unknown>)[APP_ID];
+    if (!slice || typeof slice !== 'object' || Array.isArray(slice)) {
+      throw new Error('This Hub backup does not contain ThumbForge progress.');
+    }
+    return mergeProgress(slice as LegacyProgressInput);
+  }
+  return mergeProgress(parsed as LegacyProgressInput);
+}
+
+export function importAndMergeProgressJson(
+  existing: ProgressState,
+  jsonText: string
+): ProgressState {
+  return mergeProgressStates(existing, importProgressJson(jsonText));
 }

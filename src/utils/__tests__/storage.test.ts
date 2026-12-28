@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   createEmptyProgress,
   exportProgressJson,
+  importAndMergeProgressJson,
   importProgressJson,
   mergeProgress,
   recordLessonSession,
@@ -165,5 +166,69 @@ describe('ThumbForge single-lesson mastery storage & migration', () => {
     expect(restored.favoriteLessonIds).toEqual(['tp-01-s2']);
     expect(restored.personalBests['tp-01-s2']).toBe(106);
     expect(restored.totalPracticeSec).toBe(180);
+  });
+
+  it('smart-merges disjoint device backups idempotently and unwraps unified Hub bundles', () => {
+    let deviceA = createEmptyProgress();
+    deviceA = toggleFavoriteLesson(deviceA, 'bc-01-s1');
+    deviceA = recordLessonSession(deviceA, {
+      lessonId: 'bc-01-s1',
+      durationSec: 180,
+      maxBpm: 92,
+      markCompleted: true,
+      now: new Date('2026-12-26T10:00:00'),
+    });
+
+    let deviceB = createEmptyProgress();
+    deviceB = toggleFavoriteLesson(deviceB, 'tp-02-s1');
+    deviceB = updateLessonPersonalBest(deviceB, 'bc-01-s1', 104);
+    deviceB = recordLessonSession(deviceB, {
+      lessonId: 'tp-02-s1',
+      durationSec: 240,
+      maxBpm: 110,
+      markCompleted: true,
+      now: new Date('2026-12-27T10:00:00'),
+    });
+
+    const exportedB = exportProgressJson(deviceB);
+    expect(JSON.parse(exportedB).appId).toBe('thumbforge');
+
+    const mergedOnce = importAndMergeProgressJson(deviceA, exportedB);
+    expect(mergedOnce.completedLessonIds).toEqual(['bc-01-s1', 'tp-02-s1']);
+    expect(mergedOnce.favoriteLessonIds).toEqual(['bc-01-s1', 'tp-02-s1']);
+    expect(mergedOnce.personalBests['bc-01-s1']).toBe(104);
+    expect(mergedOnce.personalBests['tp-02-s1']).toBe(110);
+    expect(mergedOnce.totalPracticeSec).toBe(420);
+    expect(mergedOnce.sessions).toHaveLength(2);
+    expect(mergedOnce.streakDays).toBe(2);
+    expect(mergedOnce.lastPracticeDate).toBe('2026-12-27');
+
+    // Idempotent: importing the same JSON again must NOT double time or sessions
+    const mergedTwice = importAndMergeProgressJson(mergedOnce, exportedB);
+    expect(mergedTwice.totalPracticeSec).toBe(420);
+    expect(mergedTwice.sessions).toHaveLength(2);
+    expect(mergedTwice.completedLessonIds).toEqual(['bc-01-s1', 'tp-02-s1']);
+
+    // Unwraps unified Guitar Practice Hub bundle
+    const hubBundle = JSON.stringify({
+      bundleType: 'guitar-practice-hub-backup',
+      version: 1,
+      exportedAt: '2026-12-28T12:00:00Z',
+      apps: {
+        thumbforge: {
+          completedLessonIds: ['pb-01-s1'],
+          favoriteLessonIds: ['pb-01-s1'],
+          personalBests: { 'pb-01-s1': 88 },
+          totalPracticeSec: 90,
+          sessions: [],
+          streakDays: 1,
+          lastPracticeDate: '2026-12-28',
+        },
+      },
+    });
+    const fromBundle = importAndMergeProgressJson(mergedTwice, hubBundle);
+    expect(fromBundle.completedLessonIds).toContain('pb-01-s1');
+    expect(fromBundle.completedLessonIds).toContain('bc-01-s1');
+    expect(fromBundle.streakDays).toBe(3);
   });
 });
